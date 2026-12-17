@@ -4,8 +4,11 @@ The privileged helper admits only the owned Nest. Offline mode answers known
 local endpoints and rejects every other request without opening a cloud socket.
 """
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import os
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -43,7 +46,9 @@ NATIVE_TEMPLATE = Path(os.environ.get('NATIVE_TEMPLATE', str(DATA_DIR / 'native-
 CAST_ASSETS = {
     '/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js': 'cast_receiver_framework.js',
     '/external_hosted/cast_3p/js_libs/prod/castlite_js_lib.js': 'castlite_js_lib.js',
+    '/external_hosted/cast_3p/js_libs/preview/castlite_js_lib.js': 'castlite_js_lib.js',
     '/external_hosted/cast_3p/js_libs/prod/sizzle.js': 'sizzle.js',
+    '/external_hosted/cast_3p/js_libs/preview/sizzle.js': 'sizzle.js',
 }
 
 
@@ -80,10 +85,28 @@ def capture_chunk(kind, flow_id):
     return capture
 
 
+_LOG_LOCK = threading.Lock()
+_LOG_HANDLER = None
+
+
+def _get_log_handler():
+    global _LOG_HANDLER
+    path = LOGS / 'proxy-events.jsonl'
+    if _LOG_HANDLER is not None and _LOG_HANDLER[0] == path:
+        return _LOG_HANDLER[1]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handler = RotatingFileHandler(path, maxBytes=10 * 1024 * 1024, backupCount=2, encoding='utf-8')
+    handler.setFormatter(logging.Formatter('%(message)s'))
+    if _LOG_HANDLER is not None:
+        _LOG_HANDLER[1].close()
+    _LOG_HANDLER = (path, handler)
+    return handler
+
+
 def log(kind, **fields):
     line = json.dumps(dict(time=datetime.now(timezone.utc).isoformat(), kind=kind, **fields))
-    with (LOGS / 'proxy-events.jsonl').open('a') as out:
-        out.write(line + '\n')
+    with _LOG_LOCK:
+        _get_log_handler().emit(logging.LogRecord('relay', logging.INFO, '', 0, line, (), None))
     print(line, flush=True)
 
 

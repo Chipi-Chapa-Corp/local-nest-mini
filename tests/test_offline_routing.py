@@ -66,9 +66,12 @@ class OfflineRoutingTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(nest_relay, "DATA_DIR", directory):
             from pathlib import Path
-            sdk = Path(directory) / "cast" / "cast_receiver_framework.js"
-            sdk.parent.mkdir()
+            cast_dir = Path(directory) / "cast"
+            cast_dir.mkdir()
+            sdk = cast_dir / "cast_receiver_framework.js"
             sdk.write_bytes(b"cached sdk")
+            (cast_dir / "castlite_js_lib.js").write_bytes(b"cached castlite")
+            (cast_dir / "sizzle.js").write_bytes(b"cached sizzle")
             flow = self.request("www.gstatic.com", "/cast/sdk/default_receiver/1.0/app.html")
             self.assertEqual(flow.response.status_code, 200)
             self.assertIn(b"skipPlayersLoad: true", flow.response.content)
@@ -76,6 +79,13 @@ class OfflineRoutingTest(unittest.TestCase):
             flow = self.request("www.gstatic.com", path)
             self.assertEqual(flow.response.content, b"cached sdk")
             self.assertEqual(flow.response.status_code, 200)
+            for channel in ("prod", "preview"):
+                for name, expected in (("castlite_js_lib.js", b"cached castlite"),
+                                       ("sizzle.js", b"cached sizzle")):
+                    lib_path = f"/external_hosted/cast_3p/js_libs/{channel}/{name}"
+                    flow = self.request("www.gstatic.com", lib_path)
+                    self.assertEqual(flow.response.status_code, 200)
+                    self.assertEqual(flow.response.content, expected)
             # Exact routes only: no arbitrary cache files or other hosts.
             self.assertEqual(self.request("other.gstatic.com", path).response.status_code, 503)
             self.assertEqual(self.request("www.gstatic.com", path + "/../secret").response.status_code, 503)

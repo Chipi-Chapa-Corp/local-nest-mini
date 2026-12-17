@@ -142,9 +142,9 @@ class Discovery:
 
 
 def monitor_nest(nest, expected_mac, connected, record, stop, *, discover=None,
-                 publish=None, probe=None):
+                 publish=None, probe=None, transient_misses=2):
     """Re-verify identity every five seconds, withdrawing stale addresses on failure."""
-    previous, address = None, None
+    previous, address, misses = None, None, 0
 
     def set_address(value):
         if value is None or value != address:
@@ -179,11 +179,16 @@ def monitor_nest(nest, expected_mac, connected, record, stop, *, discover=None,
                     mismatch = True
                 except (OSError, ValueError, HTTPException):
                     pass
-                # An address that stopped identifying as our Nest must stop routing immediately.
-                if candidate == address:
+                # Withdraw immediately on identity mismatch; tolerate transient misses below limit.
+                if candidate == address and (mismatch or misses + 1 >= transient_misses):
                     set_address(None)
             if stop.is_set():
                 break
+            if verified is None and not mismatch and address is not None and misses + 1 < transient_misses:
+                misses += 1
+                stop.wait(5)
+                continue
+            misses = 0
             state = 'connected' if verified else ('identity_mismatch' if mismatch else 'disconnected')
             if not set_address(verified):
                 stop.wait(5)

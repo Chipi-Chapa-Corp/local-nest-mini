@@ -6,6 +6,15 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 
+try:
+    import requests as _requests
+    _HTTP_SESSION = _requests.Session()
+except ImportError:
+    _requests = None
+    _HTTP_SESSION = None
+
+_DEFAULT_URLOPEN = urlopen
+
 API_URL = "https://api.keenable.ai/v1"
 MAX_OUTPUT_BYTES = 16000
 
@@ -37,9 +46,24 @@ def _request(path, *, data=None, timeout):
     key = os.environ.get("KEENABLE_API_KEY", "").strip()
     if not key:
         raise RuntimeError("Web search is not configured")
-    request = Request(API_URL + path, data=data, headers={
+    headers = {
         "X-API-Key": key, "Content-Type": "application/json", "Accept": "application/json",
-    })
+    }
+    if urlopen is _DEFAULT_URLOPEN and _HTTP_SESSION is not None:
+        method = "POST" if data is not None else "GET"
+        try:
+            with _HTTP_SESSION.request(method, API_URL + path, data=data,
+                                       headers=headers, timeout=timeout) as response:
+                if response.status_code >= 400:
+                    raise RuntimeError(f"Keenable returned HTTP {response.status_code}")
+                return response.json()
+        except RuntimeError:
+            raise
+        except (ValueError, UnicodeError):
+            raise RuntimeError("Keenable returned invalid JSON") from None
+        except (_requests.RequestException, TimeoutError, OSError):
+            raise RuntimeError("Keenable request failed or timed out") from None
+    request = Request(API_URL + path, data=data, headers=headers)
     try:
         with urlopen(request, timeout=timeout) as response:
             return json.load(response)

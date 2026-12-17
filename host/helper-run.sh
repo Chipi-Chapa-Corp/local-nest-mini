@@ -26,4 +26,4 @@ while True:
 PY
 exec python3 "$project_dir/nest_network_helper.py" \
   --interface "$INTERFACE" --nest "${NEST_IP:-}" --nest-mac "$NEST_MAC" \
-  --pc "$PC_IP" --gateway "$GATEWAY" --duration 0 --shared-http
+  --pc "$PC_IP" --gateway "$GATEWAY" --duration 0 --shared-http --keep-isolated

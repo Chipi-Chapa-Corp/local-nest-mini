@@ -64,20 +64,20 @@ class DiscoveryTests(unittest.TestCase):
     def test_dhcp_change_and_ip_reuse_withdraw_the_old_address(self):
         connected, stop = threading.Event(), threading.Event()
         published, states, events = [], [], []
-        discoveries = iter([['192.0.2.100'], ['192.0.2.101'], ['192.0.2.101'], ['192.0.2.100']])
+        discoveries = iter([['192.0.2.100'], ['192.0.2.101'], ['192.0.2.101'], ['192.0.2.101'], ['192.0.2.100']])
 
         def wait(seconds):
             states.append((connected.is_set(), published[-1]))
-            if len(states) == 4:
+            if len(states) == 5:
                 stop.set()
 
         with patch('app.nest_discovery.urllib.request.urlopen', side_effect=[
-                device(MAC), device(OTHER), device(MAC), TimeoutError(),
+                device(MAC), device(OTHER), device(MAC), TimeoutError(), TimeoutError(),
                 device(OTHER), device(OTHER)]), patch.object(stop, 'wait', side_effect=wait):
             monitor_nest('', MAC, connected, lambda **row: events.append(row), stop,
                          discover=lambda: next(discoveries), publish=published.append)
         self.assertEqual(states, [(True, '192.0.2.100'), (True, '192.0.2.101'),
-                                  (False, None), (False, None)])
+                                  (True, '192.0.2.101'), (False, None), (False, None)])
         self.assertIn(None, published[1:3])  # Old IP was withdrawn before accepting the new one.
         self.assertEqual(published[-1], None)  # Shutdown invalidates the lease too.
         self.assertEqual([r for r in events if r['kind'] == 'nest_address_changed'],

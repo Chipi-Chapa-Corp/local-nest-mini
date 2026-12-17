@@ -47,6 +47,18 @@ class PlayerTests(unittest.TestCase):
             self.player.play('http://local/line.wav', self.task['id'], wait=True, duration=2)
         self.media.play_media.assert_called_once()
 
+    def test_prepare_live_launches_default_media_receiver_when_idle(self):
+        self.cast.app_id = None
+        self.cast.start_app = Mock()
+        self.player.prepare_live()
+        self.cast.start_app.assert_called_once_with(player.DEFAULT_MEDIA_RECEIVER, timeout=player.CONNECT_TIMEOUT)
+
+    def test_prepare_live_skips_launch_when_receiver_already_active(self):
+        self.cast.app_id = player.DEFAULT_MEDIA_RECEIVER
+        self.cast.start_app = Mock()
+        self.player.prepare_live()
+        self.cast.start_app.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()

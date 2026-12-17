@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import ssl
 import tempfile
@@ -47,9 +48,25 @@ ASSISTANT_LANG = os.environ.get("ASSISTANT_LANG", "auto")
 S3_HOST = "assistant-s3-pa.googleapis.com"
 S3_PORT = int(os.environ.get("S3_SERVER_PORT", "18444"))
 SILENCE = float(os.environ.get("S3_SILENCE", "0.9"))
-ENDPOINT_INTERVAL = 0.2
+ENDPOINT_INTERVAL = 0.1
 MAX_BODY = 8 * 1024 * 1024
+MAX_SEGMENT = 4 * 1024 * 1024
 MODEL_LOCK = threading.Lock()
+_CONTROL_REPLY_CACHE: dict[tuple[Path, str], bytes] = {}
+_TEMPLATE_CACHE: dict[Path, tuple[tuple[int, int], bytes]] = {}
+_LOG_LOCK = threading.Lock()
+_LOG_HANDLER: tuple[Path, RotatingFileHandler] | None = None
+
+
+def _read_cached(path: Path) -> bytes:
+    stat = path.stat()
+    key = (stat.st_mtime_ns, stat.st_size)
+    cached = _TEMPLATE_CACHE.get(path)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    data = path.read_bytes()
+    _TEMPLATE_CACHE[path] = (key, data)
+    return data
 
 
 def tls_context():
@@ -117,33 +134,61 @@ def control_reply(service):
     """Use an existing owned-device control capture, without any cloud call."""
     if service not in {"assistant-settings", "enrollment-fetcher", "assistant-voiceless"}:
         return b""
-    for path in sorted((DATA_DIR / "streams").glob("*-req.bin")):
-        response = path.with_name(path.name.replace("-req.bin", "-resp.bin"))
-        if not response.is_file() or response.stat().st_size > 65536:
-            continue
-        try:
-            with path.open("rb") as source:
-                header = source.read(5)
-                if len(header) != 5:
-                    continue
-                size = int.from_bytes(header[1:], "big")
-                if size > 65536:
-                    continue
-                fields = _fields(source.read(size))
-            if (1, 2, service.encode()) in fields:
-                return response.read_bytes()
-        except (OSError, ValueError):
-            continue
+    cache_key = (DATA_DIR, service)
+    cached = _CONTROL_REPLY_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    streams_dir = DATA_DIR / "streams"
+    if streams_dir.is_dir():
+        for response in sorted(streams_dir.glob("*-resp.bin")):
+            if not response.is_file() or response.stat().st_size > 65536:
+                continue
+            path = response.with_name(response.name.replace("-resp.bin", "-req.bin"))
+            if not path.is_file():
+                continue
+            try:
+                with path.open("rb") as source:
+                    header = source.read(5)
+                    if len(header) != 5:
+                        continue
+                    size = int.from_bytes(header[1:], "big")
+                    if size > 65536:
+                        continue
+                    fields = _fields(source.read(size))
+                if (1, 2, service.encode()) in fields:
+                    data = response.read_bytes()
+                    _CONTROL_REPLY_CACHE[cache_key] = data
+                    return data
+            except (OSError, ValueError):
+                continue
     return _frame(_field(1, 1))
+
+
+def _log_handler() -> RotatingFileHandler | None:
+    global _LOG_HANDLER
+    log_path = DATA_DIR / "logs" / "proxy-events.jsonl"
+    if _LOG_HANDLER is not None and _LOG_HANDLER[0] == log_path:
+        return _LOG_HANDLER[1]
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        handler = RotatingFileHandler(log_path, maxBytes=10 * 1024 * 1024, backupCount=2, encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        if _LOG_HANDLER is not None:
+            _LOG_HANDLER[1].close()
+        _LOG_HANDLER = (log_path, handler)
+        return handler
+    except OSError:
+        return None
 
 
 def log(kind, **fields):
     line = json.dumps(dict(time=datetime.now(timezone.utc).isoformat(), kind=kind, **fields),
                       ensure_ascii=False)
     try:
-        (DATA_DIR / "logs" / "proxy-events.jsonl").parent.mkdir(parents=True, exist_ok=True)
-        with (DATA_DIR / "logs" / "proxy-events.jsonl").open("a") as out:
-            out.write(line + "\n")
+        with _LOG_LOCK:
+            handler = _log_handler()
+            if handler is not None:
+                handler.emit(logging.LogRecord("s3", logging.INFO, "", 0, line, (), None))
     except OSError:
         pass
     print(line, flush=True)
@@ -197,7 +242,7 @@ def _process_query(audio, task_id, byte_count, segment_sizes, received, follow_o
     if not prepared:
         return None
     ogg, result = prepared
-    native = build_response(TEMPLATE.read_bytes(), ogg)
+    native = build_response(_read_cached(TEMPLATE), ogg)
     log("native_built", task_id=task_id, bytes=len(native))
     return task_id, native, result
 
@@ -259,43 +304,65 @@ class VoiceUpload:
     def __init__(self, task_id):
         self.task_id = task_id
         self.writer = None
-        self.audio = b""
+        self.audio_len = 0
         self.sent = 0
         self.failed = False
         self.lock = asyncio.Lock()
 
+    async def _ensure_connected(self):
+        if self.writer is not None:
+            return
+        url = urllib.parse.urlsplit(ASSISTANT_URL)
+        if url.scheme != "http" or url.hostname != "127.0.0.1":
+            raise ValueError("Voice Live capture needs a loopback assistant URL")
+        _, self.writer = await asyncio.wait_for(
+            asyncio.open_connection(url.hostname, url.port or 80), 2)
+        query = urllib.parse.urlencode({"task_id": self.task_id, "lang": ASSISTANT_LANG})
+        self.writer.write(
+            f"POST /voice/live?{query} HTTP/1.1\r\nHost: {url.netloc}\r\n"
+            "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n".encode("ascii"))
+        await asyncio.wait_for(self.writer.drain(), 2)
+
+    async def connect(self):
+        async with self.lock:
+            if self.failed or self.writer is not None:
+                return
+            try:
+                await self._ensure_connected()
+            except (OSError, ValueError, TimeoutError) as exc:
+                self.failed = True
+                self.close()
+                log("voice_upload_error", task_id=self.task_id, error=type(exc).__name__)
+
     async def feed(self, audio, pcm=None):
         async with self.lock:
-            if self.failed or audio == self.audio:
+            if self.failed:
+                return
+            if pcm is None and len(audio) == self.audio_len:
                 return
             try:
                 if pcm is None:
                     pcm = await asyncio.to_thread(endpoint.decode_pcm, audio)
                 if len(pcm) <= self.sent:
+                    self.audio_len = len(audio)
                     return
-                if self.writer is None:
-                    url = urllib.parse.urlsplit(ASSISTANT_URL)
-                    if url.scheme != "http" or url.hostname != "127.0.0.1":
-                        raise ValueError("Voice Live capture needs a loopback assistant URL")
-                    _, self.writer = await asyncio.wait_for(
-                        asyncio.open_connection(url.hostname, url.port or 80), 2)
-                    query = urllib.parse.urlencode({"task_id": self.task_id, "lang": ASSISTANT_LANG})
-                    self.writer.write(
-                        f"POST /voice/live?{query} HTTP/1.1\r\nHost: {url.netloc}\r\n"
-                        "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n".encode("ascii"))
+                await self._ensure_connected()
                 chunk = pcm[self.sent:]
                 self.writer.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
                 await asyncio.wait_for(self.writer.drain(), 2)
                 self.sent = len(pcm)
-                self.audio = audio
+                self.audio_len = len(audio)
             except (OSError, ValueError, TimeoutError) as exc:
                 self.failed = True
                 self.close()
                 log("voice_upload_error", task_id=self.task_id, error=type(exc).__name__)
 
     async def commit(self):
-        self.writer.write(b"0\r\n\r\n")
-        await asyncio.wait_for(self.writer.drain(), 2)
+        async with self.lock:
+            if self.writer is None:
+                return
+            self.writer.write(b"0\r\n\r\n")
+            await asyncio.wait_for(self.writer.drain(), 2)
 
     def close(self):
         if self.writer is not None:
@@ -318,27 +385,55 @@ class Stream:
         self.debounce_task = None
         self.flow_id = uuid.uuid4().hex
         self.voice = None
+        self.voice_connect_task = None
         self.frame_offset = 0
         self.frame_count = 0
         self.service = None
         self.wake_audio_seen = False
         self.query_audio_seen = False
+        self.utterance_ended = False
+        self.query_audio = bytearray()
+        self.decoder = None
         self.heartbeat_task = None
         self.recognition_initialized = False
         self.endpoint_task = None
         self.speech_end_detected_at = None
         self.trailing_audio_ms = None
         self.capture = DATA_DIR / "streams" / f"{self.flow_id}-req.bin"
+        self._capture_file = None
+        self._capture_written = 0
+
+    def _flush_capture(self):
+        if self.service not in {None, "assistant"} and not self.wake_audio_seen and not self.query_audio_seen:
+            return
+        if self.service is None and not self.wake_audio_seen and not self.query_audio_seen:
+            return
+        if self._capture_written >= len(self.body):
+            return
+        if self._capture_file is None:
+            self.capture.parent.mkdir(parents=True, exist_ok=True)
+            self._capture_file = self.capture.open("ab")
+            os.fchmod(self._capture_file.fileno(), 0o600)
+            if os.geteuid() == 0:
+                owner = DATA_DIR.stat()
+                os.fchown(self._capture_file.fileno(), owner.st_uid, owner.st_gid)
+        self._capture_file.write(self.body[self._capture_written:])
+        self._capture_file.flush()
+        self._capture_written = len(self.body)
+
+    def close_resources(self):
+        if self.decoder is not None:
+            self.decoder.close()
+            self.decoder = None
+        if self._capture_file is not None:
+            try:
+                self._capture_file.close()
+            except OSError:
+                pass
+            self._capture_file = None
 
     def receive(self, data):
         self.body.extend(data)
-        self.capture.parent.mkdir(parents=True, exist_ok=True)
-        with self.capture.open("ab") as out:
-            os.fchmod(out.fileno(), 0o600)
-            if os.geteuid() == 0:
-                owner = DATA_DIR.stat()
-                os.fchown(out.fileno(), owner.st_uid, owner.st_gid)
-            out.write(data)
         frames = []
         while self.frame_offset + 5 <= len(self.body):
             size = int.from_bytes(self.body[self.frame_offset + 1:self.frame_offset + 5], "big")
@@ -353,16 +448,29 @@ class Stream:
             for field, wire, value in fields:
                 if field == 1 and wire == 2:
                     self.service = value.decode("utf-8", errors="replace")[:80]
+                elif field == 3 and wire == 0 and value == 1:
+                    self.utterance_ended = True
                 elif field in {62724734, 293101} and wire == 2:
-                    if any(f == 1 and w == 2 and audio for f, w, audio in _fields(value)):
+                    for f, w, audio in _fields(value):
+                        if f != 1 or w != 2 or not audio:
+                            continue
                         if field == 62724734:
                             self.wake_audio_seen = True
                         else:
                             self.query_audio_seen = True
+                            if audio.startswith(b"fLaC"):
+                                self.query_audio.clear()
+                            if len(self.query_audio) + len(audio) <= MAX_SEGMENT:
+                                self.query_audio.extend(audio)
+                                if endpoint.decode_pcm is endpoint._DEFAULT_DECODE_PCM and self.wake_audio_seen:
+                                    if self.decoder is None:
+                                        self.decoder = endpoint.FlacStreamDecoder()
+                                    self.decoder.feed(audio)
             if self.frame_count <= 3 or self.frame_count % 25 == 0:
                 log("s3_frame", flow=self.flow_id, frame=self.frame_count,
                     service=self.service, bytes=len(self.body),
                     fields=[field for field, wire, value in fields])
+        self._flush_capture()
         return frames
 
 
@@ -426,8 +534,9 @@ class Server:
                             if not state.task:
                                 state.task = asyncio.create_task(self.respond(conn, writer, state, window))
                             continue
-                        if state.voice is None and state.query_audio_seen and voice_live_enabled():
+                        if state.voice is None and state.wake_audio_seen and voice_live_enabled():
                             state.voice = VoiceUpload(state.flow_id)
+                            state.voice_connect_task = asyncio.create_task(state.voice.connect())
                         if not state.endpoint_task and state.service == "assistant":
                             if any(field == 293101 for fields in frames for field, wire, value in fields):
                                 state.endpoint_task = asyncio.create_task(
@@ -453,7 +562,7 @@ class Server:
                                     break
                         if state.debounce_task:
                             state.debounce_task.cancel()
-                        if utterance_complete(state.body):
+                        if state.utterance_ended:
                             state.task = asyncio.create_task(self.respond(conn, writer, state, window))
                         else:
                             state.debounce_task = asyncio.create_task(self.debounce(conn, writer, state, window))
@@ -472,7 +581,9 @@ class Server:
                         if state:
                             if state.voice:
                                 state.voice.close()
-                            for task in (state.task, state.debounce_task, state.heartbeat_task, state.endpoint_task):
+                            state.close_resources()
+                            for task in (state.task, state.debounce_task, state.heartbeat_task,
+                                         state.endpoint_task, state.voice_connect_task):
                                 if task:
                                     task.cancel()
                             log("s3_reset", flow=state.flow_id, code=event.error_code,
@@ -489,7 +600,9 @@ class Server:
             for state in streams.values():
                 if state.voice:
                     state.voice.close()
-                for task in (state.task, state.debounce_task, state.heartbeat_task, state.endpoint_task):
+                state.close_resources()
+                for task in (state.task, state.debounce_task, state.heartbeat_task,
+                             state.endpoint_task, state.voice_connect_task):
                     if task:
                         task.cancel()
             self.connections.discard(writer)
@@ -504,14 +617,30 @@ class Server:
 
         Google does this server-side; the Nest otherwise keeps the mic open.
         """
+        levels: list[float] = []
+        last_audio_len = 0
         try:
             while not state.done:
                 await asyncio.sleep(ENDPOINT_INTERVAL)
-                audio = extract_query_audio(bytes(state.body))
-                pcm = await asyncio.to_thread(endpoint.decode_pcm, audio)
+                if state.done:
+                    return
+                if state.decoder is not None:
+                    pcm = state.decoder.pcm()
+                    audio = bytes(state.query_audio)
+                else:
+                    audio = bytes(state.query_audio) if state.query_audio else extract_query_audio(bytes(state.body))
+                    if len(audio) == last_audio_len and levels:
+                        continue
+                    last_audio_len = len(audio)
+                    pcm = await asyncio.to_thread(endpoint.decode_pcm, audio)
                 if state.voice and not state.done and state.wake_audio_seen:
                     await state.voice.feed(audio, pcm)
-                levels = endpoint.frame_levels(pcm)
+                if endpoint.frame_levels is endpoint._DEFAULT_FRAME_LEVELS:
+                    offset = len(levels) * endpoint.FRAME * 2
+                    if len(pcm) > offset:
+                        levels.extend(endpoint.frame_levels(pcm[offset:]))
+                else:
+                    levels = endpoint.frame_levels(pcm)
                 decision, at = endpoint.decide(levels)
                 if not decision or state.done:
                     continue
@@ -560,7 +689,7 @@ class Server:
     async def quiet_close(self, conn, writer, state, window, reason):
         """End a voice turn without speech the way Google does, not as an error."""
         try:
-            reply = NO_SPEECH_TEMPLATE.read_bytes()
+            reply = _read_cached(NO_SPEECH_TEMPLATE)
             await self._send_data(conn, writer, state.stream_id, reply, window)
         except Exception as exc:
             reply = b""
@@ -583,6 +712,7 @@ class Server:
             state.closed = True
             if state.voice:
                 state.voice.close()
+            state.close_resources()
             if state.heartbeat_task:
                 state.heartbeat_task.cancel()
 
@@ -608,23 +738,23 @@ class Server:
                 log("s3_control_reply", flow=state.flow_id, service=state.service, bytes=len(reply))
             self._trailers(conn, writer, state.stream_id, 0, "")
             return
-        audio = extract_query_audio(body)
+        audio = bytes(state.query_audio) if state.query_audio else extract_query_audio(body)
         if not audio:
             log('s3_no_query_audio', flow=state.flow_id)
             await self.quiet_close(conn, writer, state, window, "no query audio")
             return
-        capture = DATA_DIR / "streams" / f"{state.flow_id}-req.bin"
-        capture.parent.mkdir(parents=True, exist_ok=True)
-        capture.write_bytes(body)
+        state._flush_capture()
         if state.voice:
-            await state.voice.feed(audio)
+            final_pcm = await asyncio.to_thread(state.decoder.finish) if state.decoder is not None else None
+            state.decoder = None
+            await state.voice.feed(audio, final_pcm)
             if state.voice.writer is not None:
                 state.query_started = True
-                await self.quiet_close(conn, writer, state, window, "reply via live Cast")
                 try:
                     await state.voice.commit()
                 except (OSError, TimeoutError) as exc:
                     log("voice_upload_error", task_id=state.flow_id, error=type(exc).__name__)
+                await self.quiet_close(conn, writer, state, window, "reply via live Cast")
                 return
         try:
             async with self.model_lock:
@@ -691,9 +821,7 @@ async def main():
     if not TEMPLATE.is_file():
         raise SystemExit(f"missing native template: {TEMPLATE}")
     context = tls_context()
-    asyncio.get_running_loop().set_debug(True)
     tls_logger = logging.getLogger("asyncio")
-    tls_logger.setLevel(logging.DEBUG)
     tls_logger.addHandler(TLSHandshakeLog())
     server = Server()
     srv = await asyncio.start_server(server.handle, "127.0.0.1", S3_PORT, ssl=context)

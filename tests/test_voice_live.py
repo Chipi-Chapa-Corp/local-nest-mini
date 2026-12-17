@@ -105,3 +105,30 @@ class CastStreamTests(unittest.TestCase):
             stream.close()
         player.play.assert_called_once_with(stream.url, task, live=True)
         self.assertEqual(b"".join(stream.read()), bytes(stream.data))
+
+    def test_parallel_web_tools_preserve_order_and_execute_concurrently(self):
+        voice = VoiceLive.__new__(VoiceLive)
+        voice.tools = [object()]
+        voice.send = Mock()
+        voice.check = Mock()
+        calls = [
+            {"type": "function_call", "name": "web_search", "call_id": "c1", "arguments": '{"query":"a"}'},
+            {"type": "function_call", "name": "web_search", "call_id": "c2", "arguments": '{"query":"b"}'},
+        ]
+        voice.events = Mock(side_effect=[
+            [{"type": "response.done", "response": {"status": "completed", "output": calls}}],
+            [{"type": "response.audio.delta", "delta": "AAE="},
+             {"type": "response.audio_transcript.delta", "delta": "Done."},
+             {"type": "response.done", "response": {"status": "completed", "output": []}}],
+        ])
+        barrier = threading.Barrier(2, timeout=2)
+        def parallel_exec(name, args):
+            barrier.wait()
+            return f"res:{args}"
+        with patch("app.voice_live.web_tools.execute", side_effect=parallel_exec):
+            reply = voice.respond("en", on_audio=Mock(), on_tool=Mock())
+        self.assertEqual(reply, "Done.")
+        outputs = [c.kwargs["item"] for c in voice.send.call_args_list
+                   if c.args[0] == "conversation.item.create"]
+        self.assertEqual([o["call_id"] for o in outputs], ["c1", "c2"])
+        self.assertEqual([o["output"] for o in outputs], ['res:{"query":"a"}', 'res:{"query":"b"}'])

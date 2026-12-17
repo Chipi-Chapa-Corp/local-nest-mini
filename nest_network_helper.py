@@ -158,12 +158,61 @@ def arp_reply(sender_mac, sender_ip, recipient_mac, recipient_ip, ethernet_sende
             socket.inet_aton(sender_ip) + recipient_mac + socket.inet_aton(recipient_ip))
 
 
-def ipv6_frame(src_mac, dst_mac, src_ip, dst_ip, payload, hop_limit=255):
+def ipv6_frame(src_mac, dst_mac, src_ip, dst_ip, payload, hop_limit=255, next_header=58):
     src, dst = socket.inet_pton(socket.AF_INET6, src_ip), socket.inet_pton(socket.AF_INET6, dst_ip)
-    pseudo = src + dst + struct.pack('!I3xB', len(payload), 58)
-    payload = payload[:2] + struct.pack('!H', checksum(pseudo + payload)) + payload[4:]
-    header = struct.pack('!IHBB', 6 << 28, len(payload), 58, hop_limit) + src + dst
+    pseudo = src + dst + struct.pack('!I3xB', len(payload), next_header)
+    if next_header == 58:
+        payload = payload[:2] + struct.pack('!H', checksum(pseudo + payload)) + payload[4:]
+    elif next_header == 6:
+        payload = payload[:16] + struct.pack('!H', checksum(pseudo + payload)) + payload[18:]
+    elif next_header == 17:
+        csum = checksum(pseudo + payload) or 0xffff
+        payload = payload[:6] + struct.pack('!H', csum) + payload[8:]
+    header = struct.pack('!IHBB', 6 << 28, len(payload), next_header, hop_limit) + src + dst
     return dst_mac + src_mac + b'\x86\xdd' + header + payload
+
+
+def ipv6_tcp_rst(local_mac, nest_mac, packet6):
+    if len(packet6) < 60 or packet6[6] != 6:
+        return None
+    src_port, dst_port, seq, ack_num = struct.unpack('!HHII', packet6[40:52])
+    flags = packet6[53]
+    if flags & 0x04:
+        return None
+    if flags & 0x02 and not (flags & 0x10):
+        rst_seq, rst_ack, rst_flags = 0, (seq + 1) & 0xffffffff, 0x14
+    else:
+        rst_seq, rst_ack, rst_flags = ack_num, 0, 0x04
+    tcp = struct.pack('!HHIIBBHHH', dst_port, src_port, rst_seq, rst_ack, 0x50, rst_flags, 0, 0, 0)
+    source6 = socket.inet_ntop(socket.AF_INET6, packet6[8:24])
+    destination6 = socket.inet_ntop(socket.AF_INET6, packet6[24:40])
+    return ipv6_frame(local_mac, nest_mac, destination6, source6, tcp, 64, next_header=6)
+
+
+def ipv6_udp_frame(src_mac, dst_mac, src_ip, dst_ip, src_port, dst_port, payload):
+    udp = struct.pack('!HHHH', src_port, dst_port, 8 + len(payload), 0) + payload
+    return ipv6_frame(src_mac, dst_mac, src_ip, dst_ip, udp, 64, next_header=17)
+
+
+def reassert_needed(frame, *, nest_mac, gateway_ip_bytes, gateway_mac, gateway6_mac):
+    if len(frame) < 42:
+        return False, False
+    ethertype = frame[12:14]
+    if ethertype == b'\x08\x06':
+        opcode = struct.unpack('!H', frame[20:22])[0]
+        sender_mac, sender_ip, target_ip = frame[22:28], frame[28:32], frame[38:42]
+        if sender_mac == nest_mac and opcode == 1 and target_ip == gateway_ip_bytes:
+            return True, False
+        if sender_mac == gateway_mac and sender_ip == gateway_ip_bytes:
+            return True, False
+        return False, False
+    if ethertype == b'\x86\xdd' and len(frame) >= 58 and frame[20] == 58 and gateway6_mac is not None:
+        src_mac, icmp_type = frame[6:12], frame[54]
+        if src_mac == gateway6_mac and icmp_type in (134, 136):
+            return False, True
+        if src_mac == nest_mac and icmp_type in (133, 135):
+            return False, True
+    return False, False
 
 
 def neighbor_advertisement(local_mac, recipient_mac, router_ip, recipient_ip, advertised_mac):
@@ -200,6 +249,7 @@ def main():
     parser.add_argument('--gateway', required=True)
     parser.add_argument('--duration', type=int, default=900, help='seconds; 0 means run until stopped')
     parser.add_argument('--shared-http', action='store_true', help='Shared local-infra gateway owns port 80 and routes Nest traffic to 18081')
+    parser.add_argument('--keep-isolated', action='store_true', help='Do not restore the real router MAC on exit/restart')
     args = parser.parse_args()
     if os.geteuid() != 0:
         parser.error('Run in the host terminal with sudo; raw Ethernet and temporary nft rules require root.')
@@ -329,7 +379,10 @@ def main():
             record(kind='ipv6_redirect_active', nest=nest6, gateway=gateway6)
         record(kind='active', nest=args.nest, pid=os.getpid(), table=table)
         deadline = None if args.duration == 0 else time.monotonic() + args.duration
+        gateway_ip_bytes = socket.inet_aton(args.gateway)
         next_arp = 0
+        last_event_arp = 0
+        last_event_nd = 0
         last_ipv6_reject = 0
         while not STOP.is_set() and (deadline is None or time.monotonic() < deadline):
             if stop_file.exists():
@@ -339,9 +392,10 @@ def main():
                 next_arp = 0  # Reapply the gateway announcement immediately on a new lease.
                 last_nest = nest
             now = time.monotonic()
-            if nest and now >= next_arp:
-                # The first successful send after an outage reapplies the redirect.
-                if link.send(arp_reply(local_mac, args.gateway, nest_mac, nest)) and gateway6:
+            if now >= next_arp:
+                if nest:
+                    link.send(arp_reply(local_mac, args.gateway, nest_mac, nest))
+                if gateway6:
                     link.send(neighbor_advertisement(local_mac, nest_mac, gateway6, nest6, local_mac))
                 next_arp = now + 1
             frame = link.recv()
@@ -350,20 +404,50 @@ def main():
                     STOP.wait(1)
                 continue
             discovery.observe(frame)
-            if not nest:
-                continue
+            need_arp, need_nd = reassert_needed(
+                frame, nest_mac=nest_mac, gateway_ip_bytes=gateway_ip_bytes,
+                gateway_mac=gateway_mac, gateway6_mac=gateway6_mac)
+            if need_arp or need_nd:
+                observed = time.monotonic()
+                if need_arp and nest and observed - last_event_arp >= 0.05:
+                    link.send(arp_reply(local_mac, args.gateway, nest_mac, nest))
+                    last_event_arp = observed
+                if need_nd and gateway6 and observed - last_event_nd >= 0.05:
+                    link.send(neighbor_advertisement(local_mac, nest_mac, gateway6, nest6, local_mac))
+                    last_event_nd = observed
             if (len(frame) >= 54 and frame[:6] == local_mac and frame[6:12] == nest_mac
                     and frame[12:14] == b'\x86\xdd'):
                 packet6 = frame[14:]
+                next_hdr = packet6[6]
+                if next_hdr == 58:
+                    continue
+                source6 = socket.inet_ntop(socket.AF_INET6, packet6[8:24])
+                destination6 = socket.inet_ntop(socket.AF_INET6, packet6[24:40])
+                if next_hdr == 17 and len(packet6) >= 48:
+                    src_port, dst_port, size, _ = struct.unpack('!HHHH', packet6[40:48])
+                    if dst_port == 53:
+                        result = dns_answer(packet6[48:40 + size], args.pc)
+                        if result:
+                            answer, name, qtype = result
+                            link.send(ipv6_udp_frame(local_mac, nest_mac, destination6, source6,
+                                                     53, src_port, answer))
+                            record(kind='dns', name=name, type=qtype, ipv6=True,
+                                   answer=args.pc if qtype == 1 else 'empty')
+                        continue
+                if next_hdr == 6:
+                    rst = ipv6_tcp_rst(local_mac, nest_mac, packet6)
+                    if rst is not None:
+                        link.send(rst)
+                        record(kind='ipv6_tcp_rst', source=source6, dst=destination6)
+                    continue
                 observed = time.monotonic()
-                # Do not answer ICMPv6 errors or neighbor discovery with errors.
-                if packet6[6] != 58 and observed - last_ipv6_reject >= 0.1 and gateway6:
-                    source6 = socket.inet_ntop(socket.AF_INET6, packet6[8:24])
-                    destination6 = socket.inet_ntop(socket.AF_INET6, packet6[24:40])
+                if observed - last_ipv6_reject >= 0.1 and gateway6:
                     error = struct.pack('!BBHI', 1, 1, 0, 0) + packet6[:1232]
                     link.send(ipv6_frame(local_mac, nest_mac, gateway6, source6, error, 64))
-                    record(kind='ipv6_rejected', source=source6, dst=destination6, protocol=packet6[6])
+                    record(kind='ipv6_rejected', source=source6, dst=destination6, protocol=next_hdr)
                     last_ipv6_reject = observed
+                continue
+            if not nest:
                 continue
             if len(frame) < 42 or frame[:6] != local_mac or frame[6:12] != nest_mac or frame[12:14] != b'\x08\x00':
                 continue
@@ -403,13 +487,14 @@ def main():
             subprocess.run([nft, 'delete', 'table', 'ip', table], check=False)
             if gateway6:
                 subprocess.run([nft, 'delete', 'table', 'ip6', table], check=False)
-            for _ in range(5 if restore_nest else 0):
-                # Keep the Ethernet source as this PC to avoid teaching the LAN
-                # switch that the router's own MAC moved to this PC's port.
-                link.send(arp_reply(gateway_mac, args.gateway, nest_mac, restore_nest, local_mac))
-                if gateway6:
-                    link.send(neighbor_advertisement(local_mac, nest_mac, gateway6, nest6, gateway6_mac))
-                time.sleep(0.1)
+            if not args.keep_isolated:
+                for _ in range(5 if restore_nest else 0):
+                    # Keep the Ethernet source as this PC to avoid teaching the LAN
+                    # switch that the router's own MAC moved to this PC's port.
+                    link.send(arp_reply(gateway_mac, args.gateway, nest_mac, restore_nest, local_mac))
+                    if gateway6:
+                        link.send(neighbor_advertisement(local_mac, nest_mac, gateway6, nest6, gateway6_mac))
+                    time.sleep(0.1)
         for server in servers:
             server.shutdown()
             server.server_close()

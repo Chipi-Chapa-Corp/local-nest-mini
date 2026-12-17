@@ -6,6 +6,7 @@ import atexit
 import math
 import os
 import re
+import shutil
 import subprocess
 import threading
 import tempfile
@@ -22,6 +23,7 @@ from .monitor import start_monitor
 from .fast_tts import FastTTS, MODELS as FAST_TTS_MODELS
 from .live_turn import LiveTurns
 from .omnivoice_tts import MODEL as OMNIVOICE_MODEL_NAME
+from . import polly_tts, t3_tools, vacuum_tools
 from .player import PLAYER
 from .processor import respond, streaming_enabled
 from .reply_stream import ReplyStreams
@@ -43,7 +45,7 @@ TTS_BACKEND = os.environ.get("TTS_BACKEND", "silero_pocket").lower()
 FAST_TTS = FastTTS(
     os.environ.get("FAST_TTS_PYTHON", str(PROJECT_DIR / "models/fast-tts-env/bin/python")),
     os.environ.get("FAST_TTS_DIR", str(PROJECT_DIR / "models/fast-tts")),
-    threads=int(os.environ.get("FAST_TTS_THREADS", "2")))
+    threads=int(os.environ.get("FAST_TTS_THREADS", "4")))
 atexit.register(FAST_TTS.close)
 OMNIVOICE_PYTHON = Path(os.environ.get("OMNIVOICE_PYTHON", str(PROJECT_DIR / "models/omnivoice-env/bin/python")))
 OMNIVOICE_DIR = Path(os.environ.get("OMNIVOICE_DIR", str(PROJECT_DIR / "models/omnivoice")))
@@ -172,6 +174,14 @@ def _audio_duration(path: Path, task_id: str | None = None) -> float:
 
 
 def _prepare_audio(source: Path, destination: Path, task_id: str | None = None):
+    try:
+        with wave.open(str(source), "rb") as audio:
+            if (audio.getnchannels() == 1 and audio.getsampwidth() == 2
+                    and audio.getframerate() == 16000 and audio.getcomptype() == "NONE"):
+                shutil.copyfile(source, destination)
+                return
+    except (OSError, EOFError, wave.Error):
+        pass
     result = _run(
         ["ffmpeg", "-v", "error", "-y", *FFMPEG_THREADS, "-i", source, "-ar", "16000",
          "-ac", "1", "-f", "wav", destination],
@@ -552,6 +562,13 @@ STREAMS = ReplyStreams(TASKS, respond=respond, synthesize=synthesize_lines,
 def _speak_pcm(text, lang, task_id):
     path = synthesize(text, lang, task_id)
     try:
+        try:
+            with wave.open(str(path), "rb") as audio:
+                if (audio.getnchannels() == 1 and audio.getsampwidth() == 2
+                        and audio.getframerate() == 24000 and audio.getcomptype() == "NONE"):
+                    return audio.readframes(audio.getnframes())
+        except (OSError, EOFError, wave.Error):
+            pass
         output = _run(["ffmpeg", "-v", "error", *FFMPEG_THREADS, "-i", path,
                        "-ac", "1", "-ar", "24000", "-f", "s16le", "pipe:1"],
                       timeout=15, task_id=task_id)
@@ -630,6 +647,9 @@ class Handler(BaseHTTPRequestHandler):
                            else OUTPUT_MODE != "cast" or (not PLAYER_ENABLED) or PLAYER.available()),
                 "output_mode": OUTPUT_MODE,
                 "voice_live": "configured" if voice_live_enabled() else "disabled",
+                "polly_tts": f"configured ({polly_tts.voice()})" if polly_tts.available() else "disabled",
+                "t3_mcp": "configured" if t3_tools.available() else "disabled",
+                "vacuum_mcp": "configured" if vacuum_tools.available() else "disabled",
                 "native_template": OUTPUT_MODE != "native" or NATIVE_TEMPLATE.is_file(),
             }
             self._json(200 if all(checks.values()) else 503,
@@ -870,6 +890,12 @@ def main():
     warm_cast = voice_live_enabled() or OUTPUT_MODE == "cast" or _streams_native_reply(acknowledged=True)
     if warm_cast and PLAYER_ENABLED and PLAYER.available():
         threading.Thread(target=PLAYER.warm, name="cast-warm", daemon=True).start()
+    if t3_tools.available():
+        threading.Thread(target=t3_tools.warm, name="t3-mcp-warm", daemon=True).start()
+    if vacuum_tools.available():
+        threading.Thread(target=vacuum_tools.warm, name="vacuum-mcp-warm", daemon=True).start()
+    if polly_tts.available():
+        threading.Thread(target=polly_tts.warm_connection, kwargs={"force": True}, name="polly-warm", daemon=True).start()
     print(f"processor listening on {LISTEN_HOST}:{LISTEN_PORT}", flush=True)
     server.serve_forever()
 

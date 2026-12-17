@@ -17,6 +17,7 @@ import array
 import math
 import os
 import subprocess
+import threading
 
 RATE = 16000
 FRAME = RATE // 10  # 100 ms
@@ -44,6 +45,104 @@ def decode_pcm(flac: bytes) -> bytes:
     return result.stdout[:len(result.stdout) // 2 * 2]
 
 
+class FlacStreamDecoder:
+    def __init__(self):
+        self._proc = None
+        self._reader = None
+        self._lock = threading.Lock()
+        self._pcm = bytearray()
+        self._closed = False
+        self._failed = False
+
+    def _start(self):
+        self._proc = subprocess.Popen(
+            ["ffmpeg", "-v", "quiet", "-probesize", "32", "-analyzeduration", "0",
+             "-threads", "1", "-filter_threads", "1", "-f", "flac", "-i", "pipe:0",
+             "-ac", "1", "-ar", str(RATE), "-f", "s16le", "-flush_packets", "1", "pipe:1"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        )
+        self._reader = threading.Thread(target=self._read_loop, daemon=True)
+        self._reader.start()
+
+    def _read_loop(self):
+        proc = self._proc
+        try:
+            while chunk := proc.stdout.read1(8192):
+                with self._lock:
+                    self._pcm.extend(chunk)
+        except OSError:
+            pass
+
+    def reset(self):
+        self.close()
+        self._closed = False
+        self._failed = False
+        with self._lock:
+            self._pcm.clear()
+
+    def feed(self, chunk: bytes) -> None:
+        if not chunk or self._closed or self._failed:
+            return
+        if chunk.startswith(b"fLaC") and self._proc is not None:
+            self.reset()
+        if self._proc is None:
+            self._start()
+        try:
+            self._proc.stdin.write(chunk)
+            self._proc.stdin.flush()
+        except OSError:
+            self._failed = True
+
+    def pcm(self) -> bytes:
+        with self._lock:
+            size = len(self._pcm) // 2 * 2
+            return bytes(self._pcm[:size])
+
+    def finish(self) -> bytes:
+        proc = self._proc
+        if proc is not None and proc.stdin is not None and not proc.stdin.closed:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        if self._reader is not None:
+            self._reader.join(timeout=5)
+        result = self.pcm()
+        self.close()
+        return result
+
+    def close(self) -> None:
+        self._closed = True
+        proc, self._proc = self._proc, None
+        reader, self._reader = self._reader, None
+        if proc is not None:
+            try:
+                if proc.stdin and not proc.stdin.closed:
+                    proc.stdin.close()
+            except OSError:
+                pass
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=1)
+                    except Exception:
+                        pass
+            if reader is not None:
+                reader.join(timeout=1)
+            try:
+                if proc.stdout and not proc.stdout.closed:
+                    proc.stdout.close()
+            except OSError:
+                pass
+
+
+_DEFAULT_DECODE_PCM = decode_pcm
+
+
 def frame_levels(pcm: bytes) -> list[float]:
     samples = array.array("h")
     samples.frombytes(pcm)
@@ -53,6 +152,9 @@ def frame_levels(pcm: bytes) -> list[float]:
         rms = math.sqrt(sum(x * x for x in chunk) / FRAME) / 32768
         levels.append(20 * math.log10(max(rms, 1e-6)))
     return levels
+
+
+_DEFAULT_FRAME_LEVELS = frame_levels
 
 
 def decide(levels: list[float], silence=None, no_speech=None, max_utterance=None,

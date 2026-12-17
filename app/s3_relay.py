@@ -227,10 +227,13 @@ class RelayServer:
                         return
                 for stream_id, state in list(streams.items()):
                     if state.finished and state.request_done.is_set():
+                        state.close_resources()
                         streams.pop(stream_id, None)
         except Exception as exc:
             log("s3_connection_error", error=f"{type(exc).__name__}: {exc}", transport="relay")
         finally:
+            for state in streams.values():
+                state.close_resources()
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)

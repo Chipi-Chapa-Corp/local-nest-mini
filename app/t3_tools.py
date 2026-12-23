@@ -62,7 +62,7 @@ TOOL_DEFINITIONS = [
     ),
     _tool_def(
         "t3_launch_thread",
-        "Start a new T3 Code thread (project_id for a repo, or scratch=true for PC/email checks). Set wait=true to wait for its reply.",
+        "Start a new T3 Code thread (project_id for a repo, or scratch=true for PC/email/thinking tasks). Set wait=true to wait for its reply; set reasoning_effort='high' for complex thinking/coding.",
         {
             "title": {"type": "string"},
             "message": {"type": "string"},
@@ -70,6 +70,7 @@ TOOL_DEFINITIONS = [
             "scratch": {"type": "boolean"},
             "wait": {"type": "boolean"},
             "archive_after": {"type": "boolean"},
+            "reasoning_effort": {"type": "string", "enum": ["low", "medium", "high"]},
         },
         ["title", "message"],
     ),
@@ -119,6 +120,9 @@ def available() -> bool:
 
 
 _CLIENT = HttpMcpClient(mcp_url, token_getter=_load_token, label="T3 MCP")
+_EFFORT_OPTION_KEYS = ("reasoningEffort", "effort", "thought_level", "variant")
+_CAPABILITIES_TTL = 300.0
+_CAPABILITIES_CACHE: tuple[float, dict] | None = None
 
 
 def warm() -> None:
@@ -128,6 +132,80 @@ def warm() -> None:
         _CLIENT._ensure_session(mcp_url(), _load_token())
     except Exception:
         pass
+
+
+def _capabilities() -> dict | None:
+    global _CAPABILITIES_CACHE
+    now = time.monotonic()
+    if _CAPABILITIES_CACHE is not None and (now - _CAPABILITIES_CACHE[0]) < _CAPABILITIES_TTL:
+        return _CAPABILITIES_CACHE[1]
+    try:
+        data = _CLIENT.call_tool("orchestrator_capabilities", {}, timeout=10)
+    except Exception:
+        return None
+    if isinstance(data, dict):
+        _CAPABILITIES_CACHE = (now, data)
+        return data
+    return None
+
+
+def _effort_option(model_entry: dict, effort: str) -> dict:
+    for opt in model_entry.get("options") or ():
+        if not isinstance(opt, dict):
+            continue
+        opt_id = opt.get("id")
+        values = opt.get("values") or ()
+        if opt_id in _EFFORT_OPTION_KEYS and effort in values:
+            return {opt_id: effort}
+    return {}
+
+
+def _resolve_model_selection(effort: str = "") -> dict | None:
+    default_provider = os.environ.get("T3_DEFAULT_PROVIDER", "").strip()
+    default_model = os.environ.get("T3_DEFAULT_MODEL", "").strip()
+    if not effort and not (default_provider and default_model):
+        return None
+    caps = _capabilities() if effort else None
+    providers = caps.get("providers") if isinstance(caps, dict) else None
+
+    if default_provider and default_model:
+        selection: dict = {"instanceId": default_provider, "model": default_model}
+        if effort and isinstance(providers, list):
+            for prov in providers:
+                if isinstance(prov, dict) and prov.get("providerInstanceId") == default_provider:
+                    for item in prov.get("models") or ():
+                        if isinstance(item, dict) and item.get("id") == default_model:
+                            opts = _effort_option(item, effort)
+                            if opts:
+                                selection["options"] = opts
+                            return selection
+        return selection
+
+    if not isinstance(providers, list):
+        return None
+
+    candidates: list[tuple[int, dict]] = []
+    for prov in providers:
+        if not isinstance(prov, dict):
+            continue
+        pid = prov.get("providerInstanceId")
+        if not isinstance(pid, str) or not pid:
+            continue
+        for item in prov.get("models") or ():
+            if not isinstance(item, dict):
+                continue
+            mid = item.get("id")
+            if not isinstance(mid, str) or not mid:
+                continue
+            opts = _effort_option(item, effort)
+            if not opts:
+                continue
+            priority = 0 if item.get("favorite") else 1
+            candidates.append((priority, {"instanceId": pid, "model": mid, "options": opts}))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda pair: pair[0])
+    return candidates[0][1]
 
 
 def _compact_read(data) -> dict | str:
@@ -310,10 +388,10 @@ def _execute(name: str, arguments: str, *, check=None, on_activity=None) -> str:
             params["projectId"] = project_id
         else:
             params["scratch"] = True
-        default_provider = os.environ.get("T3_DEFAULT_PROVIDER", "").strip()
-        default_model = os.environ.get("T3_DEFAULT_MODEL", "").strip()
-        if default_provider and default_model:
-            params["modelSelection"] = {"instanceId": default_provider, "model": default_model}
+        reasoning_effort = str(args.get("reasoning_effort") or "").strip().lower()
+        selection = _resolve_model_selection(reasoning_effort)
+        if selection:
+            params["modelSelection"] = selection
         launched = _CLIENT.call_tool("t3_thread_launch", params)
         if args.get("wait") and isinstance(launched, dict) and launched.get("threadId"):
             archive = bool(args.get("archive_after")) if "archive_after" in args else scratch

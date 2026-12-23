@@ -22,7 +22,7 @@ _DEFAULT_URLOPEN = urlopen
 from .tasks import TASKS, TaskCancelled
 from .telemetry import combine_usage, text_usage
 from .sentences import LineBuffer
-from . import web_tools, t3_tools, vacuum_tools, responses_api
+from . import web_tools, t3_tools, vacuum_tools, lights_tools, responses_api
 
 
 LOCAL_SPEECH_RULES = """- Use only the request's language and script; translate or transliterate every foreign term, name, abbreviation, and letter into that language.
@@ -40,6 +40,7 @@ You are Laylo (pronounced "lejlo"), a fast, concise voice assistant. Output only
 {LOCAL_SPEECH_RULES}
 - End every sentence with . ! or ? on its own line followed by a newline.
 - Call all needed tools before speaking; never speak preambles or call tools after starting the answer.
+- If the user asks for a simple direct action whose result is immediately obvious (such as controlling lights) and it succeeds without needing an answer, do not speak: output only NO_REPLY.
 """
 
 LLM_TIMEOUT = 300
@@ -53,8 +54,9 @@ TOOL_INSTRUCTIONS = """
 T3_INSTRUCTIONS = """
 
 # T3 Code & PC
-- Use t3_* for T3 Code projects/agents or PC checks (files, repos, apps, Brevlada email).
-- For coding tasks, call t3_launch_thread/t3_send_thread with wait=false unless asked to wait. For PC/email checks or when asked to wait, use wait=true (scratch=true, archive_after=true for one-off checks).
+- Use t3_* for T3 Code projects/agents, PC/email checks (files, repos, apps, Brevlada email), or complex tasks that need stronger reasoning.
+- When a request needs deeper thinking, complex analysis, architecture, coding, or debugging, delegate it to a T3 agent via t3_launch_thread with reasoning_effort="high" so it runs on an available high-effort subagent model.
+- For coding tasks, call t3_launch_thread/t3_send_thread with wait=false unless asked to wait. For PC/email checks, complex questions needing an immediate spoken answer, or when asked to wait, use wait=true (scratch=true, archive_after=true for one-off checks).
 - Never read raw UUIDs, file paths, URLs, or Markdown aloud.
 """
 VACUUM_INSTRUCTIONS = """
@@ -63,8 +65,65 @@ VACUUM_INSTRUCTIONS = """
 - Use vacuum_* directly for the robot vacuum (status, battery, rooms, cleaning, dock, settings, rename, voice).
 - Call vacuum_state first if you need room names/IDs (with include_map=true only for zones or goto). Never read coordinates or JSON aloud.
 """
+LIGHTS_INSTRUCTIONS = """
+
+# Lights (Zigbee)
+- Use lights_* directly for home lamps (power, brightness, warmth/color, blink, rename, pairing, ambient sync).
+- For "свет"/"лампы" or all lights, call lights_set with target="all" directly; call lights_state first only when you need lamp names or current state.
+- For simple light actions that need no spoken answer on success (on/off/toggle, brightness, warmth/color, ambient sync), pass silent=true; leave silent false/omitted for questions, multi-part requests, or when confirmation is asked.
+"""
+SILENT_REPLY_TOKEN = "NO_REPLY"
+SILENT_CAPABLE_TOOLS = frozenset({"lights_set", "lights_ambient"})
+
+
+def is_silent_reply(text: str | None) -> bool:
+    if text is None:
+        return False
+    cleaned = text.strip().rstrip(".!?").strip()
+    return cleaned.upper() == SILENT_REPLY_TOKEN
+
+
+def tool_requested_silent(name: str, arguments: str) -> bool:
+    if name not in SILENT_CAPABLE_TOOLS or not arguments:
+        return False
+    try:
+        parsed = json.loads(arguments)
+    except ValueError:
+        return False
+    return isinstance(parsed, dict) and parsed.get("silent") is True
+
+
+def tool_output_succeeded(output: str) -> bool:
+    if not output:
+        return False
+    try:
+        parsed = json.loads(output)
+    except ValueError:
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    if parsed.get("error"):
+        return False
+    if parsed.get("ok") is False:
+        return False
+    return True
+
+
+def silent_history_note(executed: list[tuple[str, str, str]]) -> str:
+    parts = []
+    for name, arguments, output in executed:
+        try:
+            args = json.loads(arguments) if arguments else {}
+            if isinstance(args, dict):
+                args = {k: v for k, v in args.items() if k != "silent"}
+            arg_str = json.dumps(args, ensure_ascii=False)
+        except ValueError:
+            arg_str = arguments or "{}"
+        parts.append(f"{name}({arg_str}) -> {output[:240]}")
+    return "Выполнено без голосового ответа: " + "; ".join(parts)
 _history = deque(maxlen=HISTORY_LIMIT)
 _conversation_lock = threading.Lock()
+_last_silent_note = ""
 
 
 def available_tools() -> list[dict]:
@@ -75,6 +134,8 @@ def available_tools() -> list[dict]:
         tools.extend(t3_tools.TOOL_DEFINITIONS)
     if vacuum_tools.available():
         tools.extend(vacuum_tools.TOOL_DEFINITIONS)
+    if lights_tools.available():
+        tools.extend(lights_tools.TOOL_DEFINITIONS)
     return tools
 
 
@@ -93,6 +154,8 @@ def tool_instructions(tools) -> str:
         text += T3_INSTRUCTIONS
     if names & vacuum_tools.TOOL_NAMES:
         text += VACUUM_INSTRUCTIONS
+    if names & lights_tools.TOOL_NAMES:
+        text += LIGHTS_INSTRUCTIONS
     return text
 
 
@@ -115,8 +178,10 @@ def respond(text: str, *, on_sentence=None, check=None, task_id=None) -> str:
     if not text:
         raise ValueError("input must not be empty")
     try:
+        global _last_silent_note
         # Keep concurrent Nest, HTTP and browser turns in one conversation order.
         with _conversation_lock:
+            _last_silent_note = ""
             if check:
                 check()
             user_message = {"role": "user", "content": text}
@@ -130,7 +195,10 @@ def respond(text: str, *, on_sentence=None, check=None, task_id=None) -> str:
             if check:
                 check()
             # Failed/cancelled requests and spoken diagnostics are not chat context.
-            _history.extend((user_message, {"role": "assistant", "content": reply}))
+            if reply:
+                _history.extend((user_message, {"role": "assistant", "content": reply}))
+            elif _last_silent_note:
+                _history.extend((user_message, {"role": "assistant", "content": _last_silent_note}))
             return reply
     except TaskCancelled:
         raise
@@ -184,13 +252,16 @@ def _request_response(messages: list[dict[str, str]], *, on_sentence=None, check
     started = time.monotonic()
     first = None
     usage = []
+    executed_tools: list[tuple[str, str, str]] = []
     while True:
         if check:
             check()
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "none" if used >= MAX_TOOL_CALLS else "auto"
-        sentences = LineBuffer(on_sentence) if on_sentence else None
+        sentences = LineBuffer(
+            lambda s: None if (not sentences.emitted and is_silent_reply(s)) else on_sentence(s)
+        ) if on_sentence else None
 
         def delta(text):
             nonlocal first
@@ -207,6 +278,17 @@ def _request_response(messages: list[dict[str, str]], *, on_sentence=None, check
         calls = message.get("tool_calls")
         if not calls:
             reply = message.get("content")
+            if isinstance(reply, str) and (is_silent_reply(reply) or (executed_tools and not reply.strip())):
+                global _last_silent_note
+                _last_silent_note = silent_history_note(executed_tools) if executed_tools else ""
+                done = time.monotonic()
+                if task_id:
+                    local = url.hostname in {"localhost", "127.0.0.1", "::1"}
+                    TASKS.start(task_id, "process", silent=True, metrics={
+                        "local": local, "cloud": not local, "total_seconds": done - started,
+                        "first_chunk_seconds": (first or done) - started, **combine_usage(usage),
+                    })
+                return ""
             if not isinstance(reply, str) or not reply.strip():
                 raise RuntimeError("LLM API returned an empty assistant message")
             done = time.monotonic()
@@ -252,6 +334,8 @@ def _request_response(messages: list[dict[str, str]], *, on_sentence=None, check
                 return t3_tools.execute(tool_name, function.get("arguments", ""), check=check)
             if tool_name in vacuum_tools.TOOL_NAMES:
                 return vacuum_tools.execute(tool_name, function.get("arguments", ""), check=check)
+            if tool_name in lights_tools.TOOL_NAMES:
+                return lights_tools.execute(tool_name, function.get("arguments", ""), check=check)
             return web_tools.execute(tool_name, function.get("arguments", ""))
 
         run_indices = [idx for idx, (_, fn, run) in enumerate(planned) if run]
@@ -263,17 +347,37 @@ def _request_response(messages: list[dict[str, str]], *, on_sentence=None, check
                     if check:
                         check()
                     results[idx] = future.result()
+        batch_executed: list[tuple[str, str, str]] = []
+        all_silent = True
         for idx, (call, function, run) in enumerate(planned):
             if not run:
                 output = "Tool limit reached. Finish this answer using the available evidence."
+                all_silent = False
             elif idx in results:
                 output = results[idx]
             else:
                 output = _run_tool(function)
+            if run:
+                tname = function.get("name", "")
+                targs = function.get("arguments", "")
+                batch_executed.append((tname, targs, output))
+                executed_tools.append((tname, targs, output))
+                if not (tool_requested_silent(tname, targs) and tool_output_succeeded(output)):
+                    all_silent = False
             if responses:
                 payload["input"].append({"type": "function_call_output", "call_id": call["id"], "output": output})
             else:
                 payload["messages"].append({"role": "tool", "tool_call_id": call["id"], "content": output})
+        if batch_executed and all_silent:
+            _last_silent_note = silent_history_note(executed_tools)
+            done = time.monotonic()
+            if task_id:
+                local = url.hostname in {"localhost", "127.0.0.1", "::1"}
+                TASKS.start(task_id, "process", silent=True, metrics={
+                    "local": local, "cloud": not local, "total_seconds": done - started,
+                    "first_chunk_seconds": done - started, **combine_usage(usage),
+                })
+            return ""
         if used >= MAX_TOOL_CALLS:
             notice = "The five-tool limit for this response is reached. Make no more tool calls; " \
                 "give your final spoken answer using available evidence. "

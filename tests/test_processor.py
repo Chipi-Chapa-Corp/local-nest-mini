@@ -524,6 +524,25 @@ class ProcessorTests(unittest.TestCase):
             player.play.assert_called_once_with(result["audio_url"], result["task_id"])
             self.assertEqual(store.get(result["task_id"])["status"], "done")
 
+    def test_silent_lights_action_skips_second_llm_round_trip(self):
+        call = self.tool_call(1, "lights_set", '{"target":"all","on":true,"silent":true}')
+        self.queue_messages({"content": None, "tool_calls": [call]})
+        lines = []
+        with patch.dict(os.environ, {"LIGHTS_MCP_URL": "http://127.0.0.1:9/lights/mcp"}), \
+             patch.object(processor.lights_tools, "execute", return_value='{"ok": true, "lights": []}') as execute:
+            reply = processor.respond("Включи свет", on_sentence=lines.append)
+        self.assertEqual(reply, "")
+        self.assertEqual(lines, [])
+        self.assertEqual(len(self.api.requests), 1)
+        execute.assert_called_once()
+        self.assertIn("lights_set", processor._history[-1]["content"])
+
+    def test_no_reply_token_returns_empty_without_speaking(self):
+        self.queue_messages({"content": "NO_REPLY"})
+        lines = []
+        self.assertEqual(processor.respond("Ок", on_sentence=lines.append), "")
+        self.assertEqual(lines, [])
+
 
 if __name__ == "__main__":
     unittest.main()

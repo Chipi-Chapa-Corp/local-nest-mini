@@ -153,7 +153,14 @@ def warm_connection(*, force: bool = False) -> None:
         pass
 
 
-def stream_pcm(text: str, *, on_chunk=None, check=None, timeout: float = 15.0) -> tuple[bytes, dict]:
+def stream_pcm(
+    text: str,
+    *,
+    on_chunk=None,
+    check=None,
+    timeout: float = 15.0,
+    output_rate: int = OUTPUT_SAMPLE_RATE,
+) -> tuple[bytes, dict]:
     global _LAST_USED
     if _SESSION is None:
         raise RuntimeError("requests library is not installed")
@@ -162,6 +169,8 @@ def stream_pcm(text: str, *, on_chunk=None, check=None, timeout: float = 15.0) -
     secret_key = os.environ.get("AWS_SECRET_ACCESS_KEY", "").strip()
     if not voice_id or not access_key or not secret_key:
         raise RuntimeError("Amazon Polly is not configured")
+    if output_rate not in {INPUT_SAMPLE_RATE, OUTPUT_SAMPLE_RATE}:
+        raise ValueError("output_rate must be 16000 or 24000")
 
     aws_region = region()
     polly_engine = engine()
@@ -170,7 +179,8 @@ def stream_pcm(text: str, *, on_chunk=None, check=None, timeout: float = 15.0) -
 
     started = time.monotonic()
     first_chunk_at = None
-    upsampler = _Upsampler16to24()
+    upsampler = _Upsampler16to24() if output_rate == OUTPUT_SAMPLE_RATE else None
+    carry = b""
     collected = bytearray() if on_chunk is None else None
     total_bytes = 0
     total_chars = 0
@@ -205,16 +215,22 @@ def stream_pcm(text: str, *, on_chunk=None, check=None, timeout: float = 15.0) -
                         check()
                     if not raw:
                         continue
-                    pcm_24k = upsampler.feed(raw)
-                    if not pcm_24k:
+                    if upsampler is not None:
+                        pcm = upsampler.feed(raw)
+                    else:
+                        data = carry + raw
+                        usable = len(data) - (len(data) % 2)
+                        carry = data[usable:]
+                        pcm = data[:usable]
+                    if not pcm:
                         continue
                     if first_chunk_at is None:
                         first_chunk_at = time.monotonic()
-                    total_bytes += len(pcm_24k)
+                    total_bytes += len(pcm)
                     if on_chunk is not None:
-                        on_chunk(pcm_24k)
+                        on_chunk(pcm)
                     else:
-                        collected.extend(pcm_24k)
+                        collected.extend(pcm)
                 _LAST_USED = time.monotonic()
         except RuntimeError:
             raise
@@ -226,7 +242,7 @@ def stream_pcm(text: str, *, on_chunk=None, check=None, timeout: float = 15.0) -
         "cloud": True,
         "first_chunk_seconds": (first_chunk_at - started) if first_chunk_at is not None else (done - started),
         "total_seconds": done - started,
-        "audio_seconds": total_bytes / (OUTPUT_SAMPLE_RATE * 2),
+        "audio_seconds": total_bytes / (output_rate * 2),
         "characters": total_chars,
         "cost_usd": total_chars * POLLY_STANDARD_RATE_PER_MILLION / 1_000_000,
         "cost_estimated": True,
@@ -234,6 +250,88 @@ def stream_pcm(text: str, *, on_chunk=None, check=None, timeout: float = 15.0) -
     return (bytes(collected) if collected is not None else b""), metrics
 
 
-def synthesize_pcm(text: str, *, check=None, timeout: float = 15.0) -> bytes:
-    pcm, _ = stream_pcm(text, check=check, timeout=timeout)
+def synthesize_pcm(text: str, *, check=None, timeout: float = 15.0, output_rate: int = OUTPUT_SAMPLE_RATE) -> bytes:
+    pcm, _ = stream_pcm(text, check=check, timeout=timeout, output_rate=output_rate)
     return pcm
+
+
+def stream_mp3(text: str, *, on_chunk=None, check=None, timeout: float = 15.0) -> tuple[bytes, dict]:
+    global _LAST_USED
+    if _SESSION is None:
+        raise RuntimeError("requests library is not installed")
+    voice_id = voice()
+    access_key = os.environ.get("AWS_ACCESS_KEY_ID", "").strip()
+    secret_key = os.environ.get("AWS_SECRET_ACCESS_KEY", "").strip()
+    if not voice_id or not access_key or not secret_key:
+        raise RuntimeError("Amazon Polly is not configured")
+
+    aws_region = region()
+    polly_engine = engine()
+    host = f"polly.{aws_region}.amazonaws.com"
+    url = f"https://{host}/v1/speech"
+
+    started = time.monotonic()
+    first_chunk_at = None
+    collected = bytearray() if on_chunk is None else None
+    total_bytes = 0
+    total_chars = 0
+
+    for piece in _split_chunks(text):
+        if check:
+            check()
+        total_chars += len(piece)
+        body = json.dumps(
+            {
+                "Engine": polly_engine,
+                "OutputFormat": "mp3",
+                "SampleRate": "22050",
+                "Text": piece,
+                "VoiceId": voice_id,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        headers = _sign_headers(
+            body,
+            host=host,
+            aws_region=aws_region,
+            access_key=access_key,
+            secret_key=secret_key,
+        )
+        try:
+            with _SESSION.post(url, data=body, headers=headers, stream=True, timeout=timeout) as resp:
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"Amazon Polly returned HTTP {resp.status_code}")
+                for raw in resp.iter_content(chunk_size=4096):
+                    if check:
+                        check()
+                    if not raw:
+                        continue
+                    if first_chunk_at is None:
+                        first_chunk_at = time.monotonic()
+                    total_bytes += len(raw)
+                    if on_chunk is not None:
+                        on_chunk(raw)
+                    else:
+                        collected.extend(raw)
+                _LAST_USED = time.monotonic()
+        except RuntimeError:
+            raise
+        except _requests.RequestException as exc:
+            raise RuntimeError(f"Amazon Polly request failed: {type(exc).__name__}") from None
+
+    done = time.monotonic()
+    metrics = {
+        "cloud": True,
+        "first_chunk_seconds": (first_chunk_at - started) if first_chunk_at is not None else (done - started),
+        "total_seconds": done - started,
+        "audio_seconds": total_bytes / 6000.0,
+        "characters": total_chars,
+        "cost_usd": total_chars * POLLY_STANDARD_RATE_PER_MILLION / 1_000_000,
+        "cost_estimated": True,
+    }
+    return (bytes(collected) if collected is not None else b""), metrics
+
+
+def synthesize_mp3(text: str, *, check=None, timeout: float = 15.0) -> bytes:
+    mp3, _ = stream_mp3(text, check=check, timeout=timeout)
+    return mp3

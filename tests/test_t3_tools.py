@@ -198,8 +198,11 @@ class T3ToolsTests(unittest.TestCase):
             ],
         ])
         order = []
-        with patch("app.voice_live.t3_tools.execute",
-                   side_effect=lambda name, args, **kw: order.append((name, args)) or '{"threads":[]}'):
+        with (
+            patch("app.voice_live.TOOL_ANNOUNCE_DELAY", 0.0),
+            patch("app.voice_live.t3_tools.execute",
+                  side_effect=lambda name, args, **kw: order.append((name, args)) or '{"threads":[]}'),
+        ):
             reply = voice.respond(
                 "ru",
                 on_audio=Mock(),
@@ -209,6 +212,43 @@ class T3ToolsTests(unittest.TestCase):
         self.assertEqual(reply, "Один агент работает.")
         requests = [call.kwargs["response"] for call in voice.send.call_args_list if call.args[0] == "response.create"]
         self.assertIn(processor.T3_INSTRUCTIONS, requests[0]["instructions"])
+
+    def test_launch_with_high_reasoning_selects_favorite_available_model(self):
+        t3_tools._CAPABILITIES_CACHE = None
+        calls, url = self._serve({
+            "orchestrator_capabilities": {
+                "providers": [
+                    {
+                        "providerInstanceId": "claudeAgent",
+                        "models": [
+                            {"id": "claude-sonnet-5-6", "favorite": False,
+                             "options": [{"id": "effort", "values": ["low", "medium", "high"]}]},
+                        ],
+                    },
+                    {
+                        "providerInstanceId": "codex",
+                        "models": [
+                            {"id": "gpt-6.3-astra", "favorite": True,
+                             "options": [{"id": "reasoningEffort", "values": ["low", "medium", "high"]}]},
+                        ],
+                    },
+                ],
+            },
+            "t3_thread_launch": {"threadId": "th-high", "runId": "r-high"},
+        })
+        with patch.dict(os.environ, {"T3_MCP_URL": url, "T3_MCP_TOKEN": "tok",
+                                     "T3_DEFAULT_PROVIDER": "", "T3_DEFAULT_MODEL": ""}):
+            out = json.loads(t3_tools.execute(
+                "t3_launch_thread",
+                json.dumps({"title": "Deep task", "message": "Analyze", "scratch": True, "reasoning_effort": "high"}),
+            ))
+        self.assertEqual(out["threadId"], "th-high")
+        launch_args = dict(calls)["t3_thread_launch"]
+        self.assertEqual(launch_args["modelSelection"], {
+            "instanceId": "codex",
+            "model": "gpt-6.3-astra",
+            "options": {"reasoningEffort": "high"},
+        })
 
 
 if __name__ == "__main__":

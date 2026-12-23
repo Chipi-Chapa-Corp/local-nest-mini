@@ -50,6 +50,11 @@ CAST_ASSETS = {
     '/external_hosted/cast_3p/js_libs/prod/sizzle.js': 'sizzle.js',
     '/external_hosted/cast_3p/js_libs/preview/sizzle.js': 'sizzle.js',
 }
+CAST_SOUND_FILES = frozenset({
+    *(f'key_{index:02d}.ogg' for index in range(1, 13)),
+    'space.ogg',
+    'typing_bed.mp3',
+})
 
 
 def local_asset(host, path, data_dir):
@@ -60,6 +65,11 @@ def local_asset(host, path, data_dir):
         return Path(__file__).parent / 'app/cast_receiver.html', 'text/html; charset=utf-8'
     if path in CAST_ASSETS:
         return Path(data_dir) / 'cast' / CAST_ASSETS[path], 'text/javascript'
+    if path.startswith('/cast/local/sounds/'):
+        name = path[len('/cast/local/sounds/'):]
+        if name in CAST_SOUND_FILES:
+            ctype = 'audio/mpeg' if name.endswith('.mp3') else 'audio/ogg'
+            return Path(__file__).parent / 'app/sounds' / name, ctype
     return None
 
 

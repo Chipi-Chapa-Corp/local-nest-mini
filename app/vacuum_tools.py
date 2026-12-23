@@ -22,9 +22,9 @@ TOOL_NAMES = frozenset({
 TOOL_DEFINITIONS = [
     tool_def(
         "vacuum_state",
-        "Get robot vacuum (Silly) live status, battery, settings, and room list. Set include_map=true only when coordinates are needed for zones or goto.",
+        "Get robot vacuum (Silly) live status, battery, settings, room list, and named map objects/furniture. Set include_map=true when coordinates (room & object centers/corners/cleanZones) are needed for zones or goto.",
         {
-            "include_map": {"type": "boolean", "description": "Include room centers, corners, and map bounds."},
+            "include_map": {"type": "boolean", "description": "Include room and object centers, corners, bounds, and map bounds."},
         },
         [],
     ),
@@ -66,6 +66,8 @@ TOOL_DEFINITIONS = [
             },
             "x": {"type": "integer"},
             "y": {"type": "integer"},
+            "target": {"type": "string", "description": "Named map object (e.g. bed) or room name for goto."},
+            "silent": {"type": "boolean", "description": "Turn suction off during goto."},
             "suction": {"type": "string", "enum": SUCTION_VALUES},
             "water": {"type": "string", "enum": WATER_VALUES},
             "volume": {"type": "integer"},
@@ -163,6 +165,18 @@ def _compact_rooms(data, *, include_map: bool = False) -> dict:
                     item[key] = r[key]
         rooms.append(item)
     out: dict = {"name": data.get("name", "Silly"), "rooms": rooms}
+    objects = []
+    for o in data.get("objects") or []:
+        if not isinstance(o, dict):
+            continue
+        item = {"id": o.get("id"), "name": o.get("name"), "shape": o.get("shape"), "roomName": o.get("roomName")}
+        if include_map:
+            for key in ("center", "bounds", "corners", "cleanZone", "vertices", "radius"):
+                if key in o:
+                    item[key] = o[key]
+        objects.append({k: v for k, v in item.items() if v is not None})
+    if objects:
+        out["objects"] = objects
     if include_map and isinstance(data.get("map"), dict):
         m = data["map"]
         out["map"] = {k: m[k] for k in ("bounds", "dock", "floorAreaM2") if k in m}
@@ -212,9 +226,17 @@ def _execute(name: str, arguments: str, *, check=None) -> str:
     if name == "vacuum_control":
         action = str(args.get("action") or "").strip()
         if action == "goto":
-            if args.get("x") is None or args.get("y") is None:
-                raise ValueError("x and y are required for goto")
-            res = _CLIENT.call_tool("vacuum_goto", {"x": int(args["x"]), "y": int(args["y"])}, timeout=20.0)
+            payload = {}
+            if args.get("target"):
+                payload["target"] = str(args["target"])
+            elif args.get("x") is not None and args.get("y") is not None:
+                payload["x"] = int(args["x"])
+                payload["y"] = int(args["y"])
+            else:
+                raise ValueError("x and y or target are required for goto")
+            if args.get("silent") is not None:
+                payload["silent"] = bool(args["silent"])
+            res = _CLIENT.call_tool("vacuum_goto", payload, timeout=20.0)
         elif action == "settings":
             payload = {
                 k: args[k]

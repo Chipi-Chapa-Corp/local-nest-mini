@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 from app import polly_tts
 from app.live_turn import LiveTurns
 from app.tasks import TaskStore
-from app.voice_live import TOOL_LABELS, VoiceLive
+from app.voice_live import SILENT_TOOL_ANNOUNCE, TOOL_LABELS, VoiceLive
 
 
 class PollyTtsTests(unittest.TestCase):
@@ -124,12 +124,54 @@ class PollyTtsTests(unittest.TestCase):
                 patch("app.live_turn.polly_tts.available", return_value=True),
                 patch("app.live_turn.polly_tts.voice", return_value="Maxim"),
                 patch("app.live_turn.polly_tts.engine", return_value="standard"),
+                patch("app.live_turn.polly_tts.synthesize_mp3", return_value=b"\xff\xfb\x90\x00" * 10),
                 patch("app.live_turn.polly_tts.synthesize_pcm", return_value=b"\x03\x00" * 50) as synth,
             ):
                 turns.warm()
-            self.assertEqual(synth.call_count, len(TOOL_LABELS) * 2)
+            expected_labels = [name for name in TOOL_LABELS if name not in SILENT_TOOL_ANNOUNCE]
+            self.assertEqual(synth.call_count, len(expected_labels) * 2)
             local_tts.assert_not_called()
             self.assertEqual(turns.status_audio["vacuum_state", "ru"], b"\x03\x00" * 50)
+            self.assertEqual(turns.status_mp3["vacuum_state", "ru"], b"\xff\xfb\x90\x00" * 10)
+
+    def test_stream_pcm_native_16k_skips_upsampling(self):
+        pcm_16k = array("h", [1000, -2000, 3000, -4000] * 10).tobytes()
+
+        class FakePolly(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/pcm")
+                self.end_headers()
+                self.wfile.write(pcm_16k)
+
+            def log_message(self, fmt, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakePolly)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        orig_post = polly_tts._SESSION.post
+        chunks = []
+        with (
+            patch.dict(os.environ, {
+                "AWS_ACCESS_KEY_ID": "AKIATEST",
+                "AWS_SECRET_ACCESS_KEY": "SECRETTEST",
+                "AWS_REGION": "eu-central-1",
+                "POLLY_VOICE": "Maxim",
+            }),
+            patch.object(
+                polly_tts._SESSION,
+                "post",
+                side_effect=lambda url, **kw: orig_post(f"http://127.0.0.1:{server.server_port}/v1/speech", **kw),
+            ),
+        ):
+            _, metrics = polly_tts.stream_pcm("Тест", on_chunk=chunks.append, output_rate=16000)
+
+        self.assertEqual(b"".join(chunks), pcm_16k)
+        self.assertAlmostEqual(metrics["audio_seconds"], len(pcm_16k) / 32000)
 
 
 if __name__ == "__main__":

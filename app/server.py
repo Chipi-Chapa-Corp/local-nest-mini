@@ -23,7 +23,7 @@ from .monitor import start_monitor
 from .fast_tts import FastTTS, MODELS as FAST_TTS_MODELS
 from .live_turn import LiveTurns
 from .omnivoice_tts import MODEL as OMNIVOICE_MODEL_NAME
-from . import polly_tts, t3_tools, vacuum_tools
+from . import lights_tools, polly_tts, t3_tools, vacuum_tools
 from .player import PLAYER
 from .processor import respond, streaming_enabled
 from .reply_stream import ReplyStreams
@@ -650,6 +650,7 @@ class Handler(BaseHTTPRequestHandler):
                 "polly_tts": f"configured ({polly_tts.voice()})" if polly_tts.available() else "disabled",
                 "t3_mcp": "configured" if t3_tools.available() else "disabled",
                 "vacuum_mcp": "configured" if vacuum_tools.available() else "disabled",
+                "lights_mcp": "configured" if lights_tools.available() else "disabled",
                 "native_template": OUTPUT_MODE != "native" or NATIVE_TEMPLATE.is_file(),
             }
             self._json(200 if all(checks.values()) else 503,
@@ -738,6 +739,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not TASKS.exists(task_id):
                     TASKS.create(task_id, source="nest")
                 TASKS.cancel(task_id)
+                threading.Thread(target=PLAYER.live_stop, args=(task_id,), daemon=True).start()
                 if stream := LIVE_TURNS.get(task_id):
                     threading.Thread(target=PLAYER.stop, args=(stream.url,), daemon=True).start()
                 self._json(200, {"task_id": task_id, "interrupted": True})
@@ -803,7 +805,12 @@ class Handler(BaseHTTPRequestHandler):
                 TASKS.start(task_id, stage, text=text, lang=lang)
                 reply = respond(text, task_id=task_id)
                 TASKS.check(task_id)
-                TASKS.finish(task_id, stage, response=reply)
+                TASKS.finish(task_id, stage, response=reply, silent=reply == "")
+                if not reply:
+                    TASKS.skip(task_id, "tts", reason="silent action")
+                    TASKS.skip(task_id, "output", reason="silent action")
+                    self._json(200, {"input": text, "response": "", "silent": True, "lang": lang, "task_id": task_id})
+                    return
                 stage = "tts"
                 TASKS.start(task_id, stage, text=reply, lang=lang)
                 audio = synthesize(reply, lang, task_id)
@@ -838,9 +845,13 @@ class Handler(BaseHTTPRequestHandler):
                 TASKS.start(task_id, stage, text=text)
                 reply = respond(text, task_id=task_id)
                 TASKS.check(task_id)
-                TASKS.finish(task_id, stage, response=reply)
+                TASKS.finish(task_id, stage, response=reply, silent=reply == "")
                 result = {"input": text, "response": reply, "lang": lang, "task_id": task_id}
-                if query.get("speak", ["1"])[0] not in {"0", "false", "no"}:
+                if not reply:
+                    result["silent"] = True
+                    TASKS.skip(task_id, "tts", reason="silent action")
+                    TASKS.skip(task_id, "output", reason="silent action")
+                elif query.get("speak", ["1"])[0] not in {"0", "false", "no"}:
                     stage = "tts"
                     TASKS.start(task_id, stage, text=reply, lang=lang)
                     audio = synthesize(reply, lang, task_id)
@@ -894,6 +905,8 @@ def main():
         threading.Thread(target=t3_tools.warm, name="t3-mcp-warm", daemon=True).start()
     if vacuum_tools.available():
         threading.Thread(target=vacuum_tools.warm, name="vacuum-mcp-warm", daemon=True).start()
+    if lights_tools.available():
+        threading.Thread(target=lights_tools.warm, name="lights-mcp-warm", daemon=True).start()
     if polly_tts.available():
         threading.Thread(target=polly_tts.warm_connection, kwargs={"force": True}, name="polly-warm", daemon=True).start()
     print(f"processor listening on {LISTEN_HOST}:{LISTEN_PORT}", flush=True)

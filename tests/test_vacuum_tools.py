@@ -142,8 +142,11 @@ class VacuumToolsTests(unittest.TestCase):
             ],
         ])
         order = []
-        with patch("app.voice_live.vacuum_tools.execute",
-                   side_effect=lambda name, args, **kw: order.append((name, args)) or '{"rooms":[]}'):
+        with (
+            patch("app.voice_live.TOOL_ANNOUNCE_DELAY", 0.0),
+            patch("app.voice_live.vacuum_tools.execute",
+                  side_effect=lambda name, args, **kw: order.append((name, args)) or '{"rooms":[]}'),
+        ):
             reply = voice.respond(
                 "ru",
                 on_audio=Mock(),

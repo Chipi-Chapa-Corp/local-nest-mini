@@ -3,15 +3,302 @@
 <head><meta charset="utf-8"><title>Local Nest audio</title></head>
 <body>
 <audio id="player" autoplay></audio>
+<audio id="live-player" autoplay></audio>
 <script src="/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
 <script>
-// These are plain local WAV files; adaptive streaming libraries are unnecessary.
-const context = cast.framework.CastReceiverContext.getInstance();
-context.start({
-  mediaElement: document.getElementById('player'),
-  skipPlayersLoad: true,
-  disableIdleTimeout: true
-});
+(() => {
+  const NS = 'urn:x-cast:local.nest';
+  const context = cast.framework.CastReceiverContext.getInstance();
+  const liveEl = document.getElementById('live-player');
+  const hasMSE = typeof MediaSource !== 'undefined'
+    && MediaSource.isTypeSupported
+    && MediaSource.isTypeSupported('audio/mpeg');
+
+  let bedBytes = null;
+  let bedLoading = null;
+  let lastSender = undefined;
+
+  let activeTurn = null;
+  let mode = 'idle'; // 'idle' | 'bed' | 'overlay' | 'speech'
+  let sessionId = 0;
+  let fadeTimer = null;
+
+  let ms = null;
+  let msUrl = null;
+  let sb = null;
+  let appendQueue = [];
+  let streamEnded = false;
+  let speechNotified = false;
+  let bedNotified = false;
+  let bedLoops = 0;
+  let overlayReturnToBed = false;
+
+  function send(payload, senderId) {
+    try {
+      context.sendCustomMessage(NS, senderId || lastSender, payload);
+    } catch (_) {}
+  }
+
+  function loadBed() {
+    if (bedLoading) return bedLoading;
+    bedLoading = fetch('/cast/local/sounds/typing_bed.mp3')
+      .then((r) => (r.ok ? r.arrayBuffer() : null))
+      .then((buf) => {
+        if (buf && buf.byteLength > 0) {
+          bedBytes = new Uint8Array(buf);
+        }
+        return bedBytes;
+      })
+      .catch(() => null);
+    return bedLoading;
+  }
+
+  function decodeBase64(b64) {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  }
+
+  function clearFade() {
+    if (fadeTimer !== null) {
+      clearInterval(fadeTimer);
+      fadeTimer = null;
+    }
+  }
+
+  function teardown() {
+    sessionId += 1;
+    clearFade();
+    appendQueue = [];
+    streamEnded = false;
+    speechNotified = false;
+    bedNotified = false;
+    bedLoops = 0;
+    overlayReturnToBed = false;
+    mode = 'idle';
+    sb = null;
+    ms = null;
+    try {
+      liveEl.pause();
+      liveEl.removeAttribute('src');
+      liveEl.load();
+    } catch (_) {}
+    if (msUrl) {
+      try { URL.revokeObjectURL(msUrl); } catch (_) {}
+      msUrl = null;
+    }
+    liveEl.volume = 1.0;
+  }
+
+  function fadeOutAndStop(fadeMs, onDone) {
+    clearFade();
+    const sid = sessionId;
+    const steps = Math.max(1, Math.round((fadeMs || 100) / 20));
+    const startVol = liveEl.volume;
+    let step = 0;
+    fadeTimer = setInterval(() => {
+      if (sid !== sessionId) {
+        clearFade();
+        return;
+      }
+      step += 1;
+      liveEl.volume = Math.max(0, startVol * (1 - step / steps));
+      if (step >= steps) {
+        clearFade();
+        teardown();
+        if (onDone) onDone();
+      }
+    }, 20);
+  }
+
+  function flushQueue(sid) {
+    if (sid !== sessionId || !sb || sb.updating) return;
+    if (appendQueue.length > 0) {
+      const next = appendQueue.shift();
+      try {
+        sb.appendBuffer(next);
+      } catch (_) {}
+      return;
+    }
+    if (mode === 'bed' && bedBytes && bedLoops < 8 && liveEl.buffered.length > 0) {
+      const end = liveEl.buffered.end(liveEl.buffered.length - 1);
+      if (end - liveEl.currentTime < 4.0) {
+        bedLoops += 1;
+        try {
+          sb.appendBuffer(bedBytes);
+        } catch (_) {}
+        return;
+      }
+    }
+    if (streamEnded && ms && ms.readyState === 'open') {
+      try {
+        ms.endOfStream();
+      } catch (_) {}
+    }
+  }
+
+  function openMse(newMode, turn, initialChunks, endAfter) {
+    teardown();
+    if (!hasMSE) return;
+    activeTurn = turn;
+    mode = newMode;
+    streamEnded = !!endAfter;
+    appendQueue = initialChunks ? initialChunks.slice() : [];
+    const sid = sessionId;
+    ms = new MediaSource();
+    msUrl = URL.createObjectURL(ms);
+    ms.addEventListener('sourceopen', () => {
+      if (sid !== sessionId || !ms) return;
+      try {
+        sb = ms.addSourceBuffer('audio/mpeg');
+        try { sb.mode = 'sequence'; } catch (_) {}
+        sb.addEventListener('updateend', () => flushQueue(sid));
+        flushQueue(sid);
+      } catch (_) {}
+    });
+    liveEl.volume = 1.0;
+    liveEl.src = msUrl;
+    const p = liveEl.play();
+    if (p && p.catch) p.catch(() => {});
+  }
+
+  liveEl.addEventListener('playing', () => {
+    if (mode === 'bed' && !bedNotified && activeTurn) {
+      bedNotified = true;
+      send({ type: 'bed_started', turn: activeTurn });
+    } else if (mode === 'speech' && !speechNotified && activeTurn) {
+      speechNotified = true;
+      send({ type: 'started', turn: activeTurn });
+    }
+  });
+
+  liveEl.addEventListener('timeupdate', () => {
+    if (mode === 'bed') {
+      flushQueue(sessionId);
+    }
+  });
+
+  liveEl.addEventListener('ended', () => {
+    const turn = activeTurn;
+    const endedMode = mode;
+    const returnToBed = overlayReturnToBed;
+    teardown();
+    if (endedMode === 'speech' && turn) {
+      send({ type: 'ended', turn });
+    } else if (endedMode === 'overlay' && returnToBed && turn && turn === activeTurn && bedBytes) {
+      openMse('bed', turn, [bedBytes], false);
+    }
+  });
+
+  function startBed(turn) {
+    activeTurn = turn;
+    if (bedBytes) {
+      openMse('bed', turn, [bedBytes], false);
+      return;
+    }
+    teardown();
+    activeTurn = turn;
+    loadBed().then((bytes) => {
+      if (bytes && activeTurn === turn && mode === 'idle') {
+        openMse('bed', turn, [bytes], false);
+      }
+    });
+  }
+
+  function queueSpeechMp3(turn, b64) {
+    const bytes = decodeBase64(b64);
+    if (!bytes.byteLength) return;
+    if (activeTurn !== turn || mode !== 'speech') {
+      openMse('speech', turn, [bytes], false);
+      return;
+    }
+    appendQueue.push(bytes);
+    flushQueue(sessionId);
+  }
+
+  function playOverlayMp3(turn, b64) {
+    if (turn !== activeTurn || mode === 'speech') return;
+    const bytes = decodeBase64(b64);
+    if (!bytes.byteLength) return;
+    const wasBed = mode === 'bed';
+    openMse('overlay', turn, [bytes], true);
+    overlayReturnToBed = wasBed;
+  }
+
+  context.addCustomMessageListener(NS, (event) => {
+    const msg = event && event.data;
+    if (!msg || typeof msg !== 'object') return;
+    if (event.senderId) lastSender = event.senderId;
+    switch (msg.type) {
+      case 'ping':
+        loadBed().then(() => {
+          send({
+            type: 'pong',
+            ready: hasMSE && !!bedBytes,
+            mse: hasMSE,
+            bedBytes: bedBytes ? bedBytes.byteLength : 0,
+          }, event.senderId);
+        });
+        break;
+      case 'bed_start':
+        startBed(msg.turn || '');
+        break;
+      case 'bed_pulse':
+        if (mode === 'bed' && msg.turn === activeTurn) {
+          flushQueue(sessionId);
+        }
+        break;
+      case 'bed_stop':
+        if (!msg.turn || msg.turn === activeTurn) {
+          if (mode === 'bed' || mode === 'overlay') {
+            fadeOutAndStop(msg.fade_ms == null ? 110 : msg.fade_ms);
+          }
+        }
+        break;
+      case 'overlay_mp3':
+        playOverlayMp3(msg.turn || activeTurn, msg.data || '');
+        break;
+      case 'mp3':
+        queueSpeechMp3(msg.turn || activeTurn, msg.data || '');
+        break;
+      case 'end':
+        if ((!msg.turn || msg.turn === activeTurn) && mode === 'speech') {
+          streamEnded = true;
+          flushQueue(sessionId);
+        }
+        break;
+      case 'stop':
+        if (!msg.turn || msg.turn === activeTurn) {
+          activeTurn = null;
+          if (mode !== 'idle') {
+            fadeOutAndStop(msg.fade_ms == null ? 25 : msg.fade_ms);
+          }
+        }
+        break;
+    }
+  });
+
+  const playerManager = context.getPlayerManager();
+  if (playerManager && playerManager.addEventListener) {
+    playerManager.addEventListener(cast.framework.events.EventType.PLAYER_LOADING, () => {
+      activeTurn = null;
+      teardown();
+    });
+  }
+
+  const customNamespaces = {};
+  customNamespaces[NS] = 'JSON';
+  context.start({
+    mediaElement: document.getElementById('player'),
+    skipPlayersLoad: true,
+    disableIdleTimeout: true,
+    customNamespaces,
+  });
+  loadBed();
+})();
 </script>
 </body>
 </html>
